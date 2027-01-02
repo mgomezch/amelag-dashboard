@@ -2,8 +2,8 @@ name: Check and Update AMELAG Wastewater Data
 
 on:
   schedule:
-    # Run at 06:00 and 15:00 UTC daily (captures RKI Wednesday midday publishing window)
-    - cron: '0 6,15 * * *'
+    # Run once every 4 days at 15:23 UTC (days 1, 5, 9, 13, 17, 21, 25, 29)
+    - cron: '23 15 */4 * *'
   workflow_dispatch:
     inputs:
       force:
@@ -27,19 +27,19 @@ jobs:
   check-and-update:
     runs-on: ubuntu-latest
     outputs:
-      has_changes: ${{ steps.sync.outputs.has_changes }}
+      needs_deploy: ${{ steps.sync.outputs.site_rebuilt == 'true' && steps.push.outputs.push_failed != 'true' }}
       upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: Check for New Commits and Sync Data
+      - name: Check for new commits and sync data
         id: sync
         run: |
           FORCE_FLAG=""
@@ -55,61 +55,141 @@ jobs:
 
           if [ $CHECK_CODE -eq 0 ] && [ -z "$FORCE_FLAG" ]; then
             echo "Upstream is already up to date. No sync needed."
-            echo "has_changes=false" >> $GITHUB_OUTPUT
+            {
+              echo "synced=false"
+              echo "data_changed=false"
+              echo "site_rebuilt=false"
+              echo "sync_failed=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ $CHECK_CODE -ne 0 ] && [ $CHECK_CODE -ne 2 ] && [ -z "$FORCE_FLAG" ]; then
+            echo "::warning::Failed to check upstream repository (exit code $CHECK_CODE)."
+            {
+              echo "synced=false"
+              echo "data_changed=false"
+              echo "site_rebuilt=false"
+              echo "sync_failed=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "New upstream commits detected (or force requested). Synchronizing data..."
-          python scripts/check_upstream.py --sync $FORCE_FLAG
+          set +e
+          python scripts/check_upstream.py --sync $FORCE_FLAG --github-output "$GITHUB_OUTPUT"
+          SYNC_CODE=$?
+          set -e
+
+          if [ $SYNC_CODE -ne 0 ]; then
+            echo "::warning::Data synchronization failed (exit code $SYNC_CODE)."
+            {
+              echo "synced=false"
+              echo "data_changed=false"
+              echo "site_rebuilt=false"
+              echo "sync_failed=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           UPSTREAM_SHA=$(cat data/upstream_commit.txt | tr -d '[:space:]')
-          echo "has_changes=true" >> $GITHUB_OUTPUT
-          echo "upstream_sha=$UPSTREAM_SHA" >> $GITHUB_OUTPUT
+          {
+            echo "sync_failed=false"
+            echo "upstream_sha=$UPSTREAM_SHA"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Commit and Push Changes
-        if: steps.sync.outputs.has_changes == 'true'
+      - name: Commit and push changes
+        id: push
+        if: steps.sync.outputs.sync_failed != 'true' && steps.sync.outputs.synced == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/ assets/ index.html en.html en/ amelag_aggregierte_kurve.tsv
           if git diff --staged --quiet; then
             echo "No file changes detected."
+            echo "push_failed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          UPSTREAM_SHORT=$(head -c 7 data/upstream_commit.txt)
+          if [ "${{ steps.sync.outputs.data_changed }}" = "true" ] || [ "${{ inputs.force }}" = "true" ]; then
+            COMMIT_MSG="chore(data): auto-update from RKI AMELAG (upstream commit $UPSTREAM_SHORT)"
           else
-            UPSTREAM_SHORT=$(head -c 7 data/upstream_commit.txt)
-            git commit -m "chore(data): auto-update from RKI AMELAG (upstream commit $UPSTREAM_SHORT)"
-            git push
+            COMMIT_MSG="chore(data): record non-data upstream commit $UPSTREAM_SHORT"
+          fi
+
+          set +e
+          git commit -m "$COMMIT_MSG" && git push
+          PUSH_CODE=$?
+          set -e
+
+          if [ $PUSH_CODE -ne 0 ]; then
+            echo "::warning::Failed to commit/push synced changes (exit code $PUSH_CODE)."
+            echo "push_failed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push_failed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify data freshness (alert only after 14 days without fresh data)
+        run: |
+          SYNC_FAILED="${{ steps.sync.outputs.sync_failed }}"
+          PUSH_FAILED="${{ steps.push.outputs.push_failed }}"
+
+          # If pushing failed, evaluate freshness against what is actually published on origin/main
+          if [ "$PUSH_FAILED" = "true" ]; then
+            git checkout origin/main -- data/last_fresh_data.txt 2>/dev/null || true
+          fi
+
+          set +e
+          python scripts/check_upstream.py --check-freshness --max-age-days 14
+          FRESH_CODE=$?
+          set -e
+
+          if [ $FRESH_CODE -ne 0 ]; then
+            echo "::error::No fresh AMELAG wastewater data has been synced in 14+ days."
+            exit 1
+          fi
+
+          if [ "$SYNC_FAILED" = "true" ] || [ "$PUSH_FAILED" = "true" ]; then
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "::warning::Scheduled update encountered an error, but data is still within the 14-day freshness window; suppressing failure alert."
+              exit 0
+            else
+              echo "::error::Manual or dispatched update failed."
+              exit 1
+            fi
           fi
 
   deploy:
     needs: check-and-update
-    if: needs.check-and-update.outputs.has_changes == 'true'
+    if: needs.check-and-update.outputs.needs_deploy == 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Updated Code
-        uses: actions/checkout@v4
+      - name: Checkout updated code
+        uses: actions/checkout@v7
         with:
           ref: main
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: Build Static Site
+      - name: Build static site
         run: |
           python scripts/build.py .
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: "."
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
